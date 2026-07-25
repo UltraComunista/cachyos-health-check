@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+VERSION="0.1.0"
+PLAIN=0
+EXIT_CODE=0
+
+if [[ ${1:-} == "--plain" ]]; then
+  PLAIN=1
+elif [[ ${1:-} == "--version" ]]; then
+  printf 'cachyos-health %s\n' "$VERSION"
+  exit 0
+elif [[ ${1:-} == "--help" || ${1:-} == "-h" ]]; then
+  cat <<'EOF'
+Usage: cachyos-health [--plain|--version|--help]
+
+Runs a read-only health check for CachyOS and Arch Linux systems.
+Use --plain to produce an easy-to-share report without ANSI colors.
+Exit status: 0 healthy, 1 warnings found, 2 critical findings.
+EOF
+  exit 0
+elif (($#)); then
+  printf 'Unknown option: %s\n' "$1" >&2
+  exit 64
+fi
+
+if ((PLAIN == 0)) && [[ -t 1 ]]; then
+  C_RESET=$'\033[0m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_RED=$'\033[31m'
+  C_BOLD=$'\033[1m'
+else
+  C_RESET=""
+  C_GREEN=""
+  C_YELLOW=""
+  C_RED=""
+  C_BOLD=""
+fi
+
+OK=0
+WARN=0
+CRIT=0
+
+heading() { printf '\n%s%s%s\n' "$C_BOLD" "$1" "$C_RESET"; }
+
+finding() {
+  local level=$1 title=$2 detail=${3:-}
+  case "$level" in
+    OK)
+      ((OK += 1))
+      printf '%s[OK]%s %s\n' "$C_GREEN" "$C_RESET" "$title"
+      ;;
+    WARN)
+      ((WARN += 1))
+      ((EXIT_CODE < 1)) && EXIT_CODE=1
+      printf '%s[WARN]%s %s\n' "$C_YELLOW" "$C_RESET" "$title"
+      ;;
+    CRIT)
+      ((CRIT += 1))
+      EXIT_CODE=2
+      printf '%s[CRIT]%s %s\n' "$C_RED" "$C_RESET" "$title"
+      ;;
+  esac
+  [[ -n "$detail" ]] && printf '       %s\n' "$detail"
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+safe_run() {
+  "$@" 2>/dev/null
+}
+
+check_os() {
+  heading "System"
+  local os="Unknown" kernel desktop session
+  if [[ -r /etc/os-release ]]; then
+    # PRETTY_NAME is supplied by the operating system.
+    os=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release | tr -d '"')
+  fi
+  kernel=$(uname -r)
+  desktop=${XDG_CURRENT_DESKTOP:-unknown}
+  session=${XDG_SESSION_TYPE:-unknown}
+  finding OK "$os" "Kernel $kernel · Desktop $desktop · Session $session"
+
+  if [[ -r /sys/devices/system/cpu/vulnerabilities/old_microcode ]] &&
+     grep -qi vulnerable /sys/devices/system/cpu/vulnerabilities/old_microcode; then
+    finding WARN "CPU microcode may be outdated" \
+      "Update the system and verify that intel-ucode or amd-ucode is installed."
+  elif pacman -Q intel-ucode >/dev/null 2>&1 ||
+       pacman -Q amd-ucode >/dev/null 2>&1; then
+    finding OK "CPU microcode package installed"
+  else
+    finding WARN "No CPU microcode package detected" \
+      "Install intel-ucode or amd-ucode according to your processor."
+  fi
+}
+
+check_updates() {
+  heading "Packages"
+  if ! have pacman; then
+    finding WARN "pacman not found; package checks skipped"
+    return
+  fi
+
+  local official foreign
+  official=$(pacman -Qn 2>/dev/null | wc -l)
+  foreign=$(pacman -Qm 2>/dev/null | wc -l)
+  finding OK "$official repository packages installed" "$foreign foreign/AUR packages"
+
+  if have checkupdates; then
+    local updates
+    updates=$(checkupdates 2>/dev/null | wc -l)
+    if ((updates > 0)); then
+      finding WARN "$updates updates available" "Run: sudo pacman -Syu"
+    else
+      finding OK "No pending repository updates"
+    fi
+  else
+    finding WARN "checkupdates is unavailable" \
+      "Install pacman-contrib for safe update checks."
+  fi
+}
+
+check_filesystems() {
+  heading "Storage"
+  local source target fstype used
+  while read -r source target fstype used; do
+    [[ -z "$target" ]] && continue
+    used=${used%\%}
+    if ((used >= 90)); then
+      finding CRIT "$target is ${used}% full" "$source ($fstype)"
+    elif ((used >= 80)); then
+      finding WARN "$target is ${used}% full" "$source ($fstype)"
+    else
+      finding OK "$target uses ${used}%" "$source ($fstype)"
+    fi
+  done < <(df -PT -x tmpfs -x devtmpfs 2>/dev/null | awk 'NR>1 {print $1, $7, $2, $6}')
+
+  if have btrfs && findmnt -rn -t btrfs >/dev/null 2>&1; then
+    local stats write read flush corrupt generation total
+    stats=$(btrfs device stats / 2>/dev/null || true)
+    if [[ -z "$stats" ]]; then
+      finding WARN "Btrfs counters require elevated access" \
+        "Re-run with sudo for the complete read-only report."
+    else
+      write=$(awk '/write_io_errs/ {s+=$NF} END {print s+0}' <<<"$stats")
+      read=$(awk '/read_io_errs/ {s+=$NF} END {print s+0}' <<<"$stats")
+      flush=$(awk '/flush_io_errs/ {s+=$NF} END {print s+0}' <<<"$stats")
+      corrupt=$(awk '/corruption_errs/ {s+=$NF} END {print s+0}' <<<"$stats")
+      generation=$(awk '/generation_errs/ {s+=$NF} END {print s+0}' <<<"$stats")
+      total=$((write + read + flush + corrupt + generation))
+      if ((corrupt > 0 || generation > 0 || read > 0)); then
+        finding CRIT "Btrfs reports $total device errors" \
+          "read=$read write=$write flush=$flush corrupt=$corrupt generation=$generation"
+      elif ((total > 0)); then
+        finding WARN "Btrfs reports $total historical device errors" \
+          "write=$write flush=$flush; inspect SMART, run a scrub, then monitor counters."
+      else
+        finding OK "Btrfs device error counters are clean"
+      fi
+    fi
+  fi
+}
+
+check_nvme() {
+  have smartctl || return
+  local source parent device smart critical media percentage smart_status
+  source=$(findmnt -no SOURCE / 2>/dev/null | sed 's/\[[^]]*\]//')
+  parent=$(lsblk -no PKNAME "$source" 2>/dev/null | head -n1)
+  device=${parent:+/dev/$parent}
+  [[ $device == /dev/nvme* ]] || return
+  if smart=$(smartctl -a "$device" 2>/dev/null); then
+    smart_status=0
+  else
+    smart_status=$?
+  fi
+  if [[ -z "$smart" || $smart_status -eq 1 || $smart_status -eq 2 ]]; then
+    finding WARN "NVMe SMART requires elevated access" \
+      "Run: sudo cachyos-health --plain"
+    return
+  fi
+  critical=$(awk -F: 'tolower($1) ~ /critical warning/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' <<<"$smart")
+  media=$(awk -F: 'tolower($1) ~ /media and data integrity errors/ {gsub(/[ ,]/, "", $2); print $2+0; exit}' <<<"$smart")
+  percentage=$(awk -F: 'tolower($1) ~ /percentage used/ {gsub(/[% \t]/, "", $2); print $2+0; exit}' <<<"$smart")
+  if [[ -n "$critical" && "$critical" != "0x00" ]] || ((media > 0)); then
+    finding CRIT "NVMe SMART reports a problem" \
+      "Critical warning: ${critical:-unknown}; media errors: ${media:-unknown}"
+  else
+    finding OK "NVMe SMART has no critical/media errors" \
+      "Estimated endurance used: ${percentage:-unknown}%"
+  fi
+}
+
+check_services() {
+  heading "Services"
+  if ! have systemctl; then
+    finding WARN "systemd not found; service checks skipped"
+    return
+  fi
+  local failed
+  failed=$(systemctl --failed --no-legend 2>/dev/null | grep -c . || true)
+  if ((failed > 0)); then
+    finding CRIT "$failed failed system services" \
+      "Inspect with: systemctl --failed"
+  else
+    finding OK "No failed system services"
+  fi
+
+  if systemctl is-enabled fstrim.timer >/dev/null 2>&1; then
+    finding OK "Periodic SSD trim is enabled"
+  else
+    finding WARN "Periodic SSD trim is not enabled" \
+      "Enable with: sudo systemctl enable --now fstrim.timer"
+  fi
+}
+
+check_gpu() {
+  heading "Graphics"
+  if lspci 2>/dev/null | grep -qi nvidia; then
+    if have nvidia-smi && nvidia-smi -L >/dev/null 2>&1; then
+      local gpu driver
+      gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1)
+      driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1)
+      finding OK "NVIDIA driver is operational" "$gpu · Driver $driver"
+    else
+      finding CRIT "NVIDIA GPU detected but nvidia-smi failed" \
+        "Verify that the running kernel and NVIDIA module versions match."
+    fi
+  else
+    finding OK "No NVIDIA GPU detected; proprietary-driver check skipped"
+  fi
+}
+
+check_battery() {
+  local bat
+  bat=$(find /sys/class/power_supply -maxdepth 1 -name 'BAT*' -print -quit 2>/dev/null)
+  [[ -n "$bat" ]] || return
+  [[ -r "$bat/energy_full" && -r "$bat/energy_full_design" ]] || return
+  local full design health
+  full=$(<"$bat/energy_full")
+  design=$(<"$bat/energy_full_design")
+  ((design > 0)) || return
+  health=$((full * 100 / design))
+  if ((health < 60)); then
+    finding CRIT "Battery health is approximately ${health}%"
+  elif ((health < 80)); then
+    finding WARN "Battery health is approximately ${health}%"
+  else
+    finding OK "Battery health is approximately ${health}%"
+  fi
+}
+
+check_logs() {
+  heading "Current boot"
+  if ! have journalctl; then
+    finding WARN "journalctl not found; boot-log checks skipped"
+    return
+  fi
+  local disk corruption oom
+  disk=$(journalctl -b -k --no-pager 2>/dev/null |
+    grep -Eic 'I/O error|blk_update_request|nvme.*(reset|timeout|failed)' || true)
+  corruption=$(journalctl -b -k --no-pager 2>/dev/null |
+    grep -Ei 'BTRFS.*(corrupt|checksum error|parent transid verify failed)' |
+    grep -Eiv 'corrupt(ion)?(_errs)?[=: ]+0([, ]|$)' | wc -l)
+  oom=$(journalctl -b --no-pager 2>/dev/null |
+    grep -Eic 'Out of memory|oom-kill|Killed process.*total-vm' || true)
+  if ((disk > 0 || corruption > 0)); then
+    finding CRIT "Storage errors appeared during this boot" \
+      "I/O/NVMe events=$disk; Btrfs corruption events=$corruption"
+  else
+    finding OK "No current-boot I/O or Btrfs corruption errors"
+  fi
+  if ((oom > 0)); then
+    finding WARN "$oom out-of-memory events found during this boot"
+  else
+    finding OK "No out-of-memory events during this boot"
+  fi
+}
+
+printf '%sCachyOS Health Check%s v%s\n' "$C_BOLD" "$C_RESET" "$VERSION"
+printf 'Read-only report generated %s\n' "$(date --iso-8601=seconds)"
+check_os
+check_updates
+check_filesystems
+check_nvme
+check_services
+check_gpu
+check_battery
+check_logs
+
+heading "Summary"
+printf '%s%d OK%s · %s%d warnings%s · %s%d critical%s\n' \
+  "$C_GREEN" "$OK" "$C_RESET" \
+  "$C_YELLOW" "$WARN" "$C_RESET" \
+  "$C_RED" "$CRIT" "$C_RESET"
+printf 'No hostname, username, serial number, IP address, or SMART serial is printed.\n'
+exit "$EXIT_CODE"
